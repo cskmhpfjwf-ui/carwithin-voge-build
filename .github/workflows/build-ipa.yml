@@ -23,16 +23,16 @@ on:
       patch_url:
         description: VOGE 补丁直链（仓库内没有 voge-port.patch 时才用）
         required: false
-        default: https://aka.doubaocdn.com/s/GEyyTu7pMC
+        default: https://aka.doubaocdn.com/s/kwtj9TgYU7
       patch_sha256:
         description: 补丁 sha256（校验用，留空则不校验）
         required: false
-        default: 3980e71eeea43b4af85fc4836f0c8f9ef4e54169db86603618078adfede4fed3
+        default: 7b88f0efd692e9a40438b448025f98638f12f8664b258183ec3213a7af4e230e
 
 env:
   DEFAULT_UPSTREAM_REF: cffbf58513558f5ad3976c7497a57d0f3eab1494
-  DEFAULT_PATCH_URL: https://aka.doubaocdn.com/s/GEyyTu7pMC
-  DEFAULT_PATCH_SHA256: 3980e71eeea43b4af85fc4836f0c8f9ef4e54169db86603618078adfede4fed3
+  DEFAULT_PATCH_URL: https://aka.doubaocdn.com/s/kwtj9TgYU7
+  DEFAULT_PATCH_SHA256: 7b88f0efd692e9a40438b448025f98638f12f8664b258183ec3213a7af4e230e
 
 jobs:
   build:
