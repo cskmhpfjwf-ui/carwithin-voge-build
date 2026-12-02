@@ -19,7 +19,7 @@ on:
       upstream_ref:
         description: CarWithin 上游提交或分支（默认是已验证过补丁的那次提交）
         required: false
-        default: cffbf58513558f5ad3976c7497a57d0f3eab1494
+        default: 856a1a5b525b26794921da51444add167dba3bb7
       patch_url:
         description: VOGE 补丁直链（仓库内没有 voge-port.patch 时才用）
         required: false
@@ -33,7 +33,7 @@ permissions:
   contents: write
 
 env:
-  DEFAULT_UPSTREAM_REF: cffbf58513558f5ad3976c7497a57d0f3eab1494
+  DEFAULT_UPSTREAM_REF: 856a1a5b525b26794921da51444add167dba3bb7
   DEFAULT_PATCH_URL: https://aka.doubaocdn.com/s/CgH6cYxUhv
   DEFAULT_PATCH_SHA256: e23545f929a09cbde84b3ce849a7c9af36bba6261121298e35acfe0efce754da
   MFI_SOURCE_IPA: https://github.com/xmz28/CarWithin/releases/download/v1.0.6/CarWithin-1.0.6-unsigned.ipa

@@ -1,5 +1,5 @@
 diff --git a/App/CfmotoOutput.swift b/App/CfmotoOutput.swift
-index 2ee0178..8bba84e 100644
+index c8fcf80..8766d87 100644
 --- a/App/CfmotoOutput.swift
 +++ b/App/CfmotoOutput.swift
 @@ -19,6 +19,8 @@ struct CfmotoProfile: Equatable {
@@ -8,10 +8,10 @@ index 2ee0178..8bba84e 100644
      var discoversEasyConn = false
 +    /// 无极 VOGE DS625X：走 VogeConnection（只监听、仪表回连、固定包名与 UUID）。
 +    var voge = false
+     var pxcVariant: PxcConnection.Variant = .standard
  
      static let fiveInch = CfmotoProfile(width: 800, height: 386, fps: 25, bitrate: 2_500_000, label: "春风 5 寸")
-     static let sixInch = CfmotoProfile(width: 1024, height: 515, fps: 30, bitrate: 4_500_000, label: "春风 6.2 寸")
-@@ -30,8 +32,11 @@ struct CfmotoProfile: Equatable {
+@@ -31,8 +33,11 @@ struct CfmotoProfile: Equatable {
  
      /// 极核 AE2 逻辑：只保证偶数，不按 16 对齐。
      /// 800×386 → 800×386，1024×515 → 1024×516。
@@ -23,7 +23,7 @@ index 2ee0178..8bba84e 100644
  
      /// 极核码率公式：2.5 Mbit/s @25 FPS，按协商帧率线性换算。
      static func bitrate(for fps: Int) -> Int { 2_500_000 * max(1, fps) / 25 }
-@@ -52,11 +57,13 @@ final class CfmotoOutput {
+@@ -53,11 +58,13 @@ final class CfmotoOutput {
  
      func start(localAddress: String, targetAddress: String, phone: TailingPhoneInfo, profile: CfmotoProfile,
                 onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
@@ -39,7 +39,7 @@ index 2ee0178..8bba84e 100644
          session = next
          next.start()
      }
-@@ -80,6 +87,10 @@ final class CfmotoOutput {
+@@ -81,6 +88,10 @@ final class CfmotoOutput {
          let onLog: (String) -> Void
          let requestKeyframe: () -> Void
          let onGiveUp: (() -> Void)?
@@ -50,7 +50,7 @@ index 2ee0178..8bba84e 100644
          private let lock = NSLock()
          private var cancelled = false
          private var acceptingFrames = true
-@@ -98,7 +109,7 @@ final class CfmotoOutput {
+@@ -100,7 +111,7 @@ final class CfmotoOutput {
          /// 协商前用 profile 的默认值（5 寸 25 FPS / 2.5 Mbit/s），协商后用仪表报的 fps 换算。
          private var effectiveFps: Int
          private var effectiveBitrate: Int
@@ -59,7 +59,7 @@ index 2ee0178..8bba84e 100644
          private var decoder: TailingH264Decoder?
          private var encoder: H264Encoder?
          private var scaledBuffer: CVPixelBuffer?
-@@ -113,49 +124,80 @@ final class CfmotoOutput {
+@@ -115,27 +126,30 @@ final class CfmotoOutput {
  
          init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo,
               profile: CfmotoProfile, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
@@ -92,19 +92,28 @@ index 2ee0178..8bba84e 100644
 -                let retryDelays = [1.5, 3.0, 5.0]
 +                let retryDelays = [0.4, 1.0, 2.0]
                  var disconnectedSince: TimeInterval?
-                 let maxReconnectDuration: TimeInterval = 180
-                 while active {
--                    let conn = PxcConnection(localIP: localAddress, targetIP: targetAddress,
--                                             phone: phone, dashboard: profile.label, discoversEasyConn: profile.discoversEasyConn, log: onLog)
+                 let identityProvider: () throws -> TailingIdentity =
+                     profile.pxcVariant == .ns150la ? NS150LAIdentity.load : TailingIdentity.load
+@@ -151,28 +165,55 @@ final class CfmotoOutput {
+                         }
+                         attemptAddress = current
+                     }
+-                    let conn = PxcConnection(localIP: attemptAddress, targetIP: targetAddress,
+-                                             phone: phone, dashboard: profile.label,
+-                                             identityProvider: identityProvider,
+-                                             discoversEasyConn: profile.discoversEasyConn,
+-                                             variant: profile.pxcVariant, log: onLog)
 +                    // VOGE 走独立会话：只监听、由仪表回连，包名与 HUID 都是仪表认死的值。
 +                    let conn: any InstrumentVideoSession = profile.voge
 +                        ? VogeConnection(localIP: localAddress, targetIP: targetAddress,
 +                                         phone: phone, dashboard: profile.label,
 +                                         defaultWidth: profile.vogeWidth, defaultHeight: profile.vogeHeight,
 +                                         defaultFPS: profile.fps, log: onLog)
-+                        : PxcConnection(localIP: localAddress, targetIP: targetAddress,
++                        : PxcConnection(localIP: attemptAddress, targetIP: targetAddress,
 +                                        phone: phone, dashboard: profile.label,
-+                                        discoversEasyConn: profile.discoversEasyConn, log: onLog)
++                                        identityProvider: identityProvider,
++                                        discoversEasyConn: profile.discoversEasyConn,
++                                        variant: profile.pxcVariant, log: onLog)
                      guard installConnection(conn) else { break }
 +                    if let voge = conn as? VogeConnection {
 +                        voge.onNegotiatedSize = { [weak self] width, height in
@@ -148,18 +157,18 @@ index 2ee0178..8bba84e 100644
                          report("仪表已连接，等待 CarPlay 画面…")
                          var first = true
                          var nextFrame = ProcessInfo.processInfo.systemUptime
-@@ -197,7 +239,7 @@ final class CfmotoOutput {
+@@ -220,7 +261,7 @@ final class CfmotoOutput {
                          }
                      } catch {
                          if active {
--                            if profile.discoversEasyConn {
-+                            if profile.discoversEasyConn && !profile.voge {
+-                            if profile.discoversEasyConn && profile.pxcVariant != .ns150la {
++                            if profile.discoversEasyConn && !profile.voge && profile.pxcVariant != .ns150la {
                                  onLog("\(profile.label)输出失败：\(error.localizedDescription)")
                                  break
                              }
-@@ -231,8 +273,8 @@ final class CfmotoOutput {
- 
-         private var active: Bool { lock.withLock { !cancelled } }
+@@ -255,8 +296,8 @@ final class CfmotoOutput {
+             return true
+         }
  
 -        private func installConnection(_ next: PxcConnection) -> Bool {
 -            let previous: PxcConnection? = lock.withLock {
@@ -168,7 +177,7 @@ index 2ee0178..8bba84e 100644
                  guard !cancelled else { return nil }
                  let old = connection
                  connection = next
-@@ -242,14 +284,14 @@ final class CfmotoOutput {
+@@ -266,14 +307,14 @@ final class CfmotoOutput {
              return active
          }
  
@@ -185,7 +194,7 @@ index 2ee0178..8bba84e 100644
                  let old = connection
                  connection = nil
                  return old
-@@ -267,7 +309,7 @@ final class CfmotoOutput {
+@@ -291,7 +332,7 @@ final class CfmotoOutput {
          }
  
          func cancel() {
@@ -195,11 +204,11 @@ index 2ee0178..8bba84e 100644
                  let old = connection
                  connection = nil
 diff --git a/App/Info.plist b/App/Info.plist
-index 5b56144..e684ba6 100644
+index b4de34d..8a2a3d5 100644
 --- a/App/Info.plist
 +++ b/App/Info.plist
 @@ -20,6 +20,8 @@
- 	<string>18</string>
+ 	<string>19</string>
  	<key>LSRequiresIPhoneOS</key>
  	<true/>
 +	<key>LSSupportsOpeningDocumentsInPlace</key>
@@ -207,7 +216,7 @@ index 5b56144..e684ba6 100644
  	<key>NSAppTransportSecurity</key>
  	<dict>
  		<key>NSAllowsLocalNetworking</key>
-@@ -68,6 +70,8 @@
+@@ -70,6 +72,8 @@
  		<string>audio</string>
  		<string>bluetooth-central</string>
  	</array>
@@ -249,7 +258,7 @@ index 0000000..a8e7fd9
 +
 +extension PxcConnection: InstrumentVideoSession {}
 diff --git a/App/MotorcycleProfile.swift b/App/MotorcycleProfile.swift
-index 42482be..4e9931d 100644
+index 8629be4..7482e18 100644
 --- a/App/MotorcycleProfile.swift
 +++ b/App/MotorcycleProfile.swift
 @@ -2,7 +2,7 @@ import Foundation
@@ -258,10 +267,10 @@ index 42482be..4e9931d 100644
  enum MotorcycleProfile: String, CaseIterable {
 -    case cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550
 +    case cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, vogeDS625X, voge250GT, zontes368E, zontes368G, zontes703RR, qjSRT550
-     case kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, koveInstrument
+     case kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, koveInstrument, ns150la, sundiroNS125LA
  
      enum Transport { case easyConn, yunmo, thinkerRide, shouqu, erya }
-@@ -18,25 +18,37 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -18,7 +18,8 @@ enum MotorcycleProfile: String, CaseIterable {
      var title: String {
          let names: [Self: String] = [
              .cfmoto700MT: "春风 700MT-ADV", .cfmoto800MT: "春风 800MT", .cfmoto675SRR: "春风 675SRR",
@@ -270,30 +279,36 @@ index 42482be..4e9931d 100644
 +            .voge250GT: "无极 250GT 7 寸（2024/25 款）", .zontes368E: "升仕 368E",
              .zontes368G: "升仕 368G", .zontes703RR: "升仕 703RR", .qjSRT550: "钱江 SRT550",
              .kove625X: "凯越 625X", .moriniXCape1200: "摩托莫里尼 X-Cape 1200",
-             .kove450Rally: "凯越 450 Rally", .kove800X: "凯越 800X", .shouqu: "首驱 480×208", .koveInstrument: "凯越仪表"]
+             .kove450Rally: "凯越 450 Rally", .kove800X: "凯越 800X", .shouqu: "首驱 480×208", .koveInstrument: "凯越仪表",
+@@ -26,14 +27,21 @@ enum MotorcycleProfile: String, CaseIterable {
+             .sundiroNS125LA: "本田 NS125LA 5 寸"]
          return CWL(names[self]!)
      }
--    var menuTitle: String { self == .shouqu ? title : title + CWL("（实验）") }
+-    var menuTitle: String { self == .shouqu || self == .kove625X ? title : title + CWL("（实验）") }
 +    var menuTitle: String {
-+        if self == .shouqu || self == .vogeDS625X || self == .voge250GT { return title }
++        if self == .shouqu || self == .kove625X || self == .vogeDS625X || self == .voge250GT { return title }
 +        return title + CWL("（实验）")
 +    }
      var width: Int {
--        switch self { case .shouqu: return 960; case .kove625X, .koveInstrument: return 640; case .moriniXCape1200: return 1024
--        case .kove450Rally: return 1280; case .kove800X: return 600; default: return 1280 }
-+        switch self { case .shouqu: return 960; case .vogeDS625X: return 1024; case .voge250GT: return 1024
+-        switch self { case .sundiroNS125LA: return 800; case .shouqu: return 960; case .kove625X, .koveInstrument: return 640; case .moriniXCape1200: return 1024
+-        case .kove450Rally: return 1280; case .kove800X: return 600; case .ns150la: return 896; default: return 1280 }
++        switch self { case .sundiroNS125LA: return 800; case .shouqu: return 960; case .ns150la: return 896
++        case .vogeDS625X: return 1024; case .voge250GT: return 1024
 +        case .kove625X, .koveInstrument: return 640
 +        case .moriniXCape1200: return 1024; case .kove450Rally: return 1280; case .kove800X: return 600; default: return 1280 }
      }
      var height: Int {
--        switch self { case .shouqu: return 416; case .kove625X, .koveInstrument: return 480; case .moriniXCape1200: return 464
--        case .kove450Rally: return 640; case .kove800X: return 1024; default: return 720 }
-+        switch self { case .shouqu: return 416; case .vogeDS625X: return 608; case .voge250GT: return 608
+-        switch self { case .sundiroNS125LA: return 480; case .shouqu: return 416; case .kove625X, .koveInstrument: return 480; case .moriniXCape1200: return 464
+-        case .kove450Rally: return 640; case .kove800X: return 1024; case .ns150la: return 768; default: return 720 }
++        switch self { case .sundiroNS125LA: return 480; case .shouqu: return 416; case .ns150la: return 768
++        case .vogeDS625X: return 608; case .voge250GT: return 608
 +        case .kove625X, .koveInstrument: return 480
 +        case .moriniXCape1200: return 464; case .kove450Rally: return 640; case .kove800X: return 1024; default: return 720 }
      }
      var fps: Int { transport == .shouqu ? 5 : (transport == .yunmo || transport == .erya) ? 10 : 30 }
-     var defaultAddress: String { transport == .yunmo ? "192.168.4.1" : "" }
+     /// 本田车机固定把自己放在 P2P 网关位。
+@@ -43,6 +51,12 @@ enum MotorcycleProfile: String, CaseIterable {
+     }
      var byteCatBLE: Bool { self == .kove450Rally }
      var detail: String {
 +        if self == .vogeDS625X {
@@ -305,7 +320,7 @@ index 42482be..4e9931d 100644
          switch transport {
          case .erya: return CWL("Erya · JPEG · 目标 10 FPS · 尺寸由仪表协商")
          case .shouqu: return CWL("480×208 · JPEG · 目标 5 FPS · 仪表逐帧拉取")
-@@ -47,6 +59,12 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -53,6 +67,12 @@ enum MotorcycleProfile: String, CaseIterable {
      }
      var instructions: String {
          var text = self == .shouqu ? CWL("首驱 480×208 已收到实车投屏成功反馈。先让 iPhone 加入仪表 Wi-Fi，启动仪表互联页面，再在这里启动 CarPlay。声音沿用 iPhone 或蓝牙。") : CWL("此车型尚未通过 CarWithin 实车验证。先让 iPhone 加入仪表 Wi-Fi，启动仪表互联页面，再在这里启动 CarPlay。声音沿用 iPhone 或蓝牙。")
@@ -315,10 +330,10 @@ index 42482be..4e9931d 100644
 +        if self == .voge250GT {
 +            text += "\n" + CWL("2024/25 款无极仪表（极享 8.63–8.66 新增适配）：热点名形如 VOGE-5G-XXXX，网段 192.168.0.x，网关 192.168.0.1，扫码 modelid 多为 37604。2025 款实车实测：仪表 0x0010 自报 1024×608、码率 4194304（4.19 Mbit/s），网段也可能是 192.168.13.x，所以默认面板按 1024×608 起，避免首播后再因尺寸不一致重启会话；老款若报 800×480 仍会被 0x0010 纠正。App 会按仪表 0x0010 报上来的宽高和码率重新起编码器，用不到手填。IP 留空时按本机网段 .1 推断，也能认 192.168.0.x。")
 +        }
-         if self == .koveInstrument {
-             text += "\n" + CWL("适用于官方凯越 App 的 Wi-Fi 仪表方案，尚未确认具体车型。先手动加入仪表 Wi-Fi，IP 与端口按仪表二维码填写；默认画面端口 11111、控制端口 11113。仅支持 JPEG 420，暂不包含蓝牙配网、二维码扫描和车把控制。测试后请导出诊断日志，并反馈车型、仪表固件及官方 App 是否能投屏。")
+         if self == .kove625X {
+             return CWL("已收到凯越 625X 实车出画反馈。先打开仪表互联页面，让 iPhone 加入仪表 Wi-Fi，再启动 CarPlay。")
          }
-@@ -59,7 +77,23 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -74,7 +94,23 @@ enum MotorcycleProfile: String, CaseIterable {
          if self == .zontes368G || self == .zontes703RR || self == .kove800X { text += "\n" + CWL("上游仍有部分功能或车型兼容性未确认，车把控制尚未接入。") }
          return text
      }
@@ -327,7 +342,6 @@ index 42482be..4e9931d 100644
 +    /// 无极仪表：面板尺寸由仪表在 0x0010 里报，CarPlay 渲染尺寸要跟着它走。
 +    var voge: Bool { self == .vogeDS625X || self == .voge250GT }
      var pxcProfile: CfmotoProfile {
--        .init(width: width, height: height, fps: 30, bitrate: 3_500_000, label: title, discoversEasyConn: true)
 +        if self == .vogeDS625X {
 +            var profile = CfmotoProfile(width: width, height: height, fps: 30, bitrate: 4_194_304,
 +                                        label: title, discoversEasyConn: true)
@@ -340,11 +354,11 @@ index 42482be..4e9931d 100644
 +            profile.voge = true
 +            return profile
 +        }
-+        return .init(width: width, height: height, fps: 30, bitrate: 3_500_000, label: title, discoversEasyConn: true)
-     }
- }
+         if self == .sundiroNS125LA {
+             // 实车：800×480，wantFps=0，按 24 FPS 编；bitRate 请求 4 194 304。
+             return .init(width: 800, height: 480, fps: 24, bitrate: 4_194_304,
 diff --git a/App/NativeReceiver.swift b/App/NativeReceiver.swift
-index 10b33d5..051aee1 100644
+index 84bdea4..f282cfd 100644
 --- a/App/NativeReceiver.swift
 +++ b/App/NativeReceiver.swift
 @@ -62,6 +62,8 @@ final class NativeReceiver {
@@ -356,19 +370,20 @@ index 10b33d5..051aee1 100644
      private let motorcycle = MotorcycleOutput(name: "motorcycle")
      private let motorcyclePXC = CfmotoOutput(name: "motorcycle-pxc")
      private let cfmoto5 = CfmotoOutput(name: "cfmoto5")
-@@ -171,7 +173,9 @@ final class NativeReceiver {
-                         model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                         width: configuration.width, height: configuration.height, rotation: 1)
+@@ -180,7 +182,10 @@ final class NativeReceiver {
+                         }
+                     } : nil
                      self.motorcyclePXC.start(localAddress: configuration.address, targetAddress: address, phone: phone,
--                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe)
+-                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe, onGiveUp: onGiveUp)
 +                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe,
++                        onGiveUp: onGiveUp,
 +                        onNegotiatedSize: { [weak self] width, height in self?.onInstrumentSize?(width, height) },
 +                        bitrateCap: configuration.vogeBitrateCap)
                  } else {
                      let target = address.isEmpty ? (PxcConnection.gateway(for: configuration.address) ?? profile.defaultAddress) : address
                      self.motorcycle.start(localAddress: configuration.address, targetAddress: target,
 diff --git a/App/ReceiverConfiguration.swift b/App/ReceiverConfiguration.swift
-index f8e502a..34fbf4a 100644
+index b1934c0..f1e2c43 100644
 --- a/App/ReceiverConfiguration.swift
 +++ b/App/ReceiverConfiguration.swift
 @@ -40,6 +40,8 @@ struct ReceiverConfiguration {
@@ -381,10 +396,10 @@ index f8e502a..34fbf4a 100644
      var eryaControlPort: UInt16 = 11113
      var motorcycleBluetoothID: UUID?
 diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
-index e55e91d..fb78b18 100644
+index e20cdee..b486c8b 100644
 --- a/App/ReceiverViewController.swift
 +++ b/App/ReceiverViewController.swift
-@@ -10,6 +10,15 @@ import ImageIO
+@@ -13,6 +13,15 @@ import ImageIO
  import UniformTypeIdentifiers
  import Security
  
@@ -400,7 +415,7 @@ index e55e91d..fb78b18 100644
  final class ReceiverViewController: UIViewController, CLLocationManagerDelegate {
      private let receiver = NativeReceiver()
      private let antBMS = ANTBMSController()
-@@ -179,6 +188,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+@@ -182,6 +191,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
          let index = max(0, min(zeehoAE4iEncodeProfileControl.selectedSegmentIndex, options.count - 1))
          return options[index]
      }
@@ -414,7 +429,7 @@ index e55e91d..fb78b18 100644
      private var usesAutomaticZeehoAddress: Bool {
          if outputMode == .zeehoSEPlus { return zeehoSEPlusAutomaticSwitch.isOn }
          return (outputMode == .zeeho || outputMode == .zeehoAE4i) && zeeho62AutomaticSwitch.isOn
-@@ -221,6 +237,52 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+@@ -224,6 +240,52 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
          default: return nil
          }
      }
@@ -467,19 +482,19 @@ index e55e91d..fb78b18 100644
      private func updateCfmotoStatus(_ message: String) {
          cfmotoStatus.text = message
          cfmotoCardStatus.text = message
-@@ -277,9 +339,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+@@ -317,9 +379,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
      private let headUnitOutput = ChoiceMenu(items: HeadUnitOutput.menuOrder.map(\.title))
      private enum HeadUnitOutput: Int {
          // Persisted in headUnitOutputV2. Append new modes after existing values.
--        case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument
-+        case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument, vogeDS625X, voge250GT
+-        case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument, zxmoto25, zxmoto26, ns150la, sundiroNS125LA
++        case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument, vogeDS625X, voge250GT, zxmoto25, zxmoto26, ns150la, sundiroNS125LA
          // Display order is independent of the persisted raw values above.
--        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X]
-+        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .benelliTRK, .vogeDS800X, .vogeDS625X, .voge250GT, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X]
+-        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .ns150la, .sundiroNS125LA, .zxmoto25, .zxmoto26, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X]
++        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .ns150la, .sundiroNS125LA, .zxmoto25, .zxmoto26, .benelliTRK, .vogeDS800X, .vogeDS625X, .voge250GT, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X]
          var menuIndex: Int { Self.menuOrder.firstIndex(of: self)! }
-         var title: String {
-             switch self {
-@@ -323,6 +385,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         var isZXMoto: Bool { self == .zxmoto25 || self == .zxmoto26 }
+         var zxmotoPresetAddress: String? {
+@@ -373,6 +435,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
              case .cfmoto675SRR: return .cfmoto675SRR
              case .benelliTRK: return .benelliTRK
              case .vogeDS800X: return .vogeDS800X
@@ -488,7 +503,7 @@ index e55e91d..fb78b18 100644
              case .zontes368E: return .zontes368E
              case .zontes368G: return .zontes368G
              case .zontes703RR: return .zontes703RR
-@@ -781,6 +845,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+@@ -856,6 +920,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
              guard let self, self.running, self.outputMode.cfmoto else { return }
              self.updateCfmotoStatus(message)
          }
@@ -501,8 +516,8 @@ index e55e91d..fb78b18 100644
          receiver.onNinebotState = { [weak self] message in
              guard let self, self.running, self.outputMode.ninebotMode != nil else { return }
              self.updateNinebotStatus(message)
-@@ -967,7 +1037,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
-     private func planDisplay(for screen: CarScreen?) -> DisplayPlan {
+@@ -1050,7 +1120,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         }
          if let profile = outputMode.motorcycleProfile {
              let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
 -            return DisplayPlan(width: profile.width, height: profile.height, fps: 30, codec: .h264, iconWidthMM: icon)
@@ -514,7 +529,7 @@ index e55e91d..fb78b18 100644
          }
          if let cfmoto = cfmotoProfile {
              let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
-@@ -1305,6 +1379,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+@@ -1389,6 +1463,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
          }
          if let profile = outputMode.motorcycleProfile {
              config.motorcycleProfile = profile
@@ -524,7 +539,7 @@ index e55e91d..fb78b18 100644
              if profile.transport == .erya {
                  config.eryaVideoPort = UInt16(eryaVideoPortField.text ?? "") ?? 0
                  config.eryaControlPort = UInt16(eryaControlPortField.text ?? "") ?? 0
-@@ -1874,6 +1951,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+@@ -2026,6 +2103,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
          updateAirPlayStatus(CWL("等待启动 CarPlay。"))
          updateCarLifeStatus(CWL("等待启动 CarPlay。"))
          running = false
@@ -532,7 +547,7 @@ index e55e91d..fb78b18 100644
          sessionHasVehicleButton = false
          screenAdaptation?.cancel(); screenAdaptation = nil
          reportedScreen = nil; primaryViewer = nil; pendingRestartReason = nil
-@@ -2023,6 +2101,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+@@ -2181,6 +2259,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
          zeehoAE4iFrameRateControl.isEnabled = value
          zeehoAE4iBitrateControl.isEnabled = value
          zeehoAE4iEncodeProfileControl.isEnabled = value
@@ -540,16 +555,16 @@ index e55e91d..fb78b18 100644
          cfmotoAddressField.isEnabled = value
          ninebotAddressField.isEnabled = value
          ninebot43AddressField.isEnabled = value
-@@ -2224,7 +2303,7 @@ extension ReceiverViewController {
-             (CWL("极核"), [.zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i]),
-             (CWL("春风"), [.cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR]),
+@@ -2391,7 +2470,7 @@ extension ReceiverViewController {
              (CWL("首驱"), [.shouqu]),
+             (CWL("本田"), [.ns150la, .sundiroNS125LA]),
+             (CWL("张雪"), [.zxmoto25, .zxmoto26]),
 -            (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS800X]),
 +            (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS625X, .voge250GT, .vogeDS800X]),
              (CWL("升仕"), [.zontes368E, .zontes368G, .zontes703RR]),
              (CWL("钱江"), [.qjSRT550]), (CWL("凯越"), [.kove625X, .koveInstrument, .kove450Rally, .kove800X]),
              (CWL("摩托莫里尼"), [.moriniXCape1200])
-@@ -2312,6 +2391,10 @@ extension ReceiverViewController {
+@@ -2479,6 +2558,10 @@ extension ReceiverViewController {
          let savedAE4iProfile = ZeehoEncodeProfile(rawValue: defaults.integer(forKey: "zeehoAE4iEncodeProfile")) ?? .baseline
          zeehoAE4iEncodeProfileControl.selectedSegmentIndex = ZeehoEncodeProfile.allCases.firstIndex(of: savedAE4iProfile) ?? 0
          zeehoAE4iEncodeProfileControl.addTarget(self, action: #selector(zeehoAE4iSettingsChanged), for: .valueChanged)
@@ -560,7 +575,7 @@ index e55e91d..fb78b18 100644
          zeehoSEPlusVideoModeControl.addTarget(self, action: #selector(zeehoVideoSettingsChanged), for: .valueChanged)
          for field in [eryaVideoPortField, eryaControlPortField] {
              field.keyboardType = .numberPad
-@@ -2404,6 +2487,13 @@ extension ReceiverViewController {
+@@ -2580,6 +2663,13 @@ extension ReceiverViewController {
          refreshVideoOutputSummary()
          reloadVisibleSettings()
      }
@@ -574,7 +589,7 @@ index e55e91d..fb78b18 100644
      @objc private func zeehoAutomaticAddressChanged() {
          UserDefaults.standard.set(zeehoSEPlusAutomaticSwitch.isOn, forKey: "zeehoSEPlusAutomaticAddress")
          UserDefaults.standard.set(zeeho62AutomaticSwitch.isOn, forKey: "zeeho62AutomaticAddress")
-@@ -2715,7 +2805,13 @@ extension ReceiverViewController {
+@@ -3047,7 +3137,13 @@ extension ReceiverViewController {
      fileprivate func displayPage() -> SettingsPageController {
          page(CWL("画面")) { [unowned self] in
              if let profile = outputMode.motorcycleProfile {
@@ -586,10 +601,10 @@ index e55e91d..fb78b18 100644
 +                    detail = profile.detail
 +                }
 +                return [SettingsSection(profile.title, footer: profile.instructions, [.info(CWL("仪表画面"), detail)]),
+                     viewAreaSection(),
                      SettingsSection(CWL("图标"), [.control(CWL("CarPlay 图标大小"), icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])]
              }
-             if let cfmoto = cfmotoProfile {
-@@ -3127,6 +3223,11 @@ extension ReceiverViewController {
+@@ -3551,6 +3647,11 @@ extension ReceiverViewController {
                  guard let profile = outputMode.motorcycleProfile else { return [] }
                  var rows: [SettingsRow] = [.info(CWL("仪表画面"), profile.detail),
                      .field(CWL("仪表 IP 地址"), motorcycleAddressField, placeholder: profile.defaultAddress.isEmpty ? CWL("留空自动查找") : profile.defaultAddress), .note(motorcycleStatus)]
@@ -601,23 +616,21 @@ index e55e91d..fb78b18 100644
                  if profile.transport == .erya {
                      rows.append(.field(CWL("画面 TCP 端口"), eryaVideoPortField, placeholder: "11111"))
                      rows.append(.field(CWL("控制 TCP 端口"), eryaControlPortField, placeholder: "11113"))
-@@ -3484,14 +3585,36 @@ extension ReceiverViewController {
-         let model = withUnsafeBytes(of: &system.machine) {
-             String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
-         }
--        return SettingsSection(CWL("诊断信息"), [
-+        return SettingsSection(footer: CWL("侧载包若缺少内置 MFi 身份，可通过「文件 → 我的 iPhone → CarWithin → IdentityImport」放入 certificate.p7b、leaf.cer、private.x963 后点上面这项导入；导入后写入 Keychain，无需再次导入。"), [
-             .page(CWL("日志"), icon: ("doc.text.fill", .systemGray)) { [unowned self] in self.logPage() },
+@@ -3922,8 +4023,33 @@ extension ReceiverViewController {
+         rows += [
              .info(CWL("浏览器页面"), BrowserReceiverPage.version),
              .info(CWL("设备"), "\(model) · iOS \(UIDevice.current.systemVersion)"),
--            .info(CWL("MFi 身份"), identity != nil ? CWL("已载入") : CWL("未载入"))
 +            .info(CWL("MFi 身份"), identity != nil ? CWL("已载入") : CWL("未载入")),
 +            .action(CWL("导入 MFi 身份（从“文件”）"), icon: ("square.and.arrow.down", .systemBlue)) { [unowned self] in
 +                self.importIdentityFromDocuments()
 +            }
-         ])
-     }
- 
+         ]
+-        return SettingsSection(CWL("诊断信息"), rows)
++        return SettingsSection(CWL("诊断信息"),
++                               footer: CWL("侧载包若缺少内置 MFi 身份，可通过「文件 → 我的 iPhone → CarWithin → IdentityImport」放入 certificate.p7b、leaf.cer、private.x963 后点上面这项导入；导入后写入 Keychain，无需再次导入。"),
++                               rows)
++    }
++
 +    /// 侧载构建没有 `--import-mfi-identity` 启动参数可用，这里提供界面入口：
 +    /// 读取 Documents/IdentityImport 下的三个文件，验证 ECDSA 后写入 Keychain。
 +    private func importIdentityFromDocuments() {
@@ -635,11 +648,9 @@ index e55e91d..fb78b18 100644
 +            alert(CWL("导入失败"), CWL("请确认「文件 → 我的 iPhone → CarWithin → IdentityImport」中已放入 certificate.p7b、leaf.cer、private.x963。错误：{1}", [String(describing: error.localizedDescription)]))
 +        }
 +        reloadVisibleSettings()
-+    }
-+
+     }
+ 
      private func diagnosticsPage() -> SettingsPageController {
-         page(CWL("诊断与实验")) { [unowned self] in
-             experimentSections() + [diagnosticsSection()]
 diff --git a/App/TailingSocket.swift b/App/TailingSocket.swift
 index 1179902..4e7d433 100644
 --- a/App/TailingSocket.swift
@@ -1364,10 +1375,10 @@ index 0000000..dce177b
 +    }
 +}
 diff --git a/TDSCarKit.xcodeproj/project.pbxproj b/TDSCarKit.xcodeproj/project.pbxproj
-index 6aa0036..ae7e974 100644
+index e8b9ce5..114331e 100644
 --- a/TDSCarKit.xcodeproj/project.pbxproj
 +++ b/TDSCarKit.xcodeproj/project.pbxproj
-@@ -94,6 +94,10 @@ D6983BA5CA7041AE8981B978 = { isa = PBXFileReference; lastKnownFileType = sourcec
+@@ -104,6 +104,10 @@ D744F7E2D389F2EDD11BB55F = { isa = PBXBuildFile; fileRef = 446985517F2000438E836
  D92B5F9C85296A150E0844E1 = { isa = PBXBuildFile; fileRef = 43E373FACA7D137BB0E474DF; };
  060F57C531851BF81A6A2D68 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/PxcConnection.swift"; sourceTree = "<group>"; };
  1A105685347FC75EEF80FFAE = { isa = PBXBuildFile; fileRef = 060F57C531851BF81A6A2D68; };
@@ -1378,14 +1389,16 @@ index 6aa0036..ae7e974 100644
  354FC70B8CB0A837B12B807B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/ReceiverConfiguration.swift"; sourceTree = "<group>"; };
  43112985E0A8F7FAAB956A9E = { isa = PBXBuildFile; fileRef = 354FC70B8CB0A837B12B807B; };
  4B70235FFE972F257D61E968 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/ReceiverViewController.swift"; sourceTree = "<group>"; };
-@@ -290,8 +294,8 @@ DBD8F5BFBF4F8E9725C385C2 = { isa = PBXFileReference; lastKnownFileType = text.js
+@@ -318,9 +322,9 @@ DBD8F5BFBF4F8E9725C385C2 = { isa = PBXFileReference; lastKnownFileType = text.js
  2C205A7868D17655A7F700CA = { isa = PBXBuildFile; fileRef = DBD8F5BFBF4F8E9725C385C2; };
  38A007151ABE87CC01A5B6E9 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = TDSCarKit.app; sourceTree = BUILT_PRODUCTS_DIR; };
  FBDC4F23F93125BBEEAE800C = { isa = PBXGroup; name = Products; children = (38A007151ABE87CC01A5B6E9,); sourceTree = "<group>"; };
--64292B1C2B2E13EAD8788FC8 = { isa = PBXGroup; children = (5AE3FD3B152F054D10D2D79D,75A37F601A1BC4418DBF5673,38D49F0CC1029D4F9F7F4714,88EE41E90E802F76407F8E4E,F17EB8379178EF804B1C9770,7363CE38FC2E2B8EC79091DD,EF380427ACDEC6B0D0675D84,0FC063C47C1B6FBDC0FB3C93,35AC37C3A96D5BCA42D4ABC8,4C1AE09B96606444A46AA132,1B7CC79EFBED7594F84DBD37,EEA5EA14F4F25876D95A1285,C73ED9EB7064ACDBB2EF3041,10F20CB5269F7E50BBF0AE40,575E3399A1442CCAC5A79931,8C60B0AAF013CD73B180689D,3C241FB52D18614C66A83C76,309C233AE8697475B9123BC8,BF3A69A086EFDEE36CFCEF7B,A14BC9A1582FB7301EBA4EEC,020864086579988BC901BB0A,53BD38A08293BBCCBC182639,16E2A38BC8A7D4D0FB884AB6,18BA2B2B0F1312E3F3B8DBA2,7F9605296A9E8F64599C6D61,28AE99664256BB5FA05152BF,43A08A842E89C864862B3AB0,57D600127F8DC0C4A189ACFA,006CE173AA11C4647C3777A8,BF9238B57F26421F0EB43E52,AD9E2489FC88299405766913,59DB484630DAD05A9DD9EA6F,710754EDDB93961D8CFD06B0,5EACFBA67C89F5CE7A02AA47,F2BB160E136AC572CF8DB69A,C5D2105AF31552EE5133BC3D,07F56AF5C64640432F486F25,3BD1454AEC0C62BC619F529A,364FE2A30DCCDEAF6DAE1687,20D1B2651E00E520C5660692,6AF3F2E542AC14DF20A41F8A,C53F2C997F39A9F76F0FDF26,48E1C9F471B51889D986E066,E9D368B6A679BA4668F1A3B6,D6983BA5CA7041AE8981B978,43E373FACA7D137BB0E474DF,060F57C531851BF81A6A2D68,354FC70B8CB0A837B12B807B,4B70235FFE972F257D61E968,6E16358245C1D6E4C9ECD5FA,B374C20AACA7AAE5D44C7088,ABBA65B5037C443EA066A8BF,9A0F10BEFD88498D2C5AA47D,448273F1404163A99FD345D3,DDB5FDB8F612C6BD718868E2,7BAEDF1212F9D1065D1112FF,B5981FAF46062A6323066CC1,D81C00A6973F944302FCC28C,F1F1006A6933CF59351244FE,B04FAD42C897506E681468AD,15C6BB68729B79CB1589593B,E1742C549D25653794782E49,D69FD1F200ECE2D7FA951B51,0DB07374C0552052BA7F7854,8D464BD62D730B97B6762067,5224C86BD8E16022D2A3D1FE,24D25E3C50CC9A0575E5FF1D,1E01738CFB87BC0126A2372B,83325D1BB00AFF80B480E04F,524FD5835DE1E773246C7CEA,F1DFF5C89446FB55ABE66E51,A128EE7B1D5AC4CEE859F163,C9F89B7E1AD4F9FE63CB7E8F,DD59F7CEAA11A9F216DD527A,D3F8C56D7B6DEA9C9CA53610,29C0B88DFD31A3CB69BAF601,1C1816364EE73AD87BF627E7,ACC1561DF69FBE51F3219461,35A0CC3E8F23C3EB816A0AB0,2DEC945B188F585D6BE0F4D2,5B44E63C988BDC4F5B5026B9,8D5DFF775EA46C6E23AA28B5,0F5C1FCAA17FA67FE2BE494F,FD01B522CF927B62CC738785,18C6E806A6C11F650900F11C,42F88476143CBFB20B9DD4DF,5D07B3D0A4D991604F15F108,623E748ACDB32B46F1EF2D64,BD74B9ADA42AB5190BABF2E0,064D1D18BF37A576BECF3C4B,E7E0634DF08F36C3C9857CF9,1939436FECE25437CD60CE70,CAD66983B64BEC8DADD8923B,7CF469AB54702446B6BF13AC,80F0CD187C5DB6C728E0F7AE,1F6016C51C4785796B4E10AE,CE88A7095BF805A25364474C,C45AC415A1D962848010FAC1,98FF31CE96596741B0A7A233,5C19D1AF920BB7BB9DDAB5C5,22621929CC1224A7E38CB420,3C7DF7D7BDBE0E190CA358F3,4C15547F7887F6D8488371E6,4B40B47C25CC3D6FEBC90E8D,628D8A061D4436A93C79A6B2,6FDD82CF05C6EB37A51B866C,C8B768A00E2B6A84702F2D49,EAF705621FFD3715639DD39D,A463F1790232D91FE430CB66,94C09502D8BCE582091447F6,0C62FC291D945B322D112CB8,AF752662F5CAF2EA82D4BA88,75E81123FE07B05287A2894B,B1A0375891B9144FB9714900,223EEAD835A8EB0DEE6C9168,EF58C9479E75E06BDA321A90,664C31BA46CF1D5E3B64D435,51E6C9F1887BA490821729AC,0D9E496F6FDD084D2475F032,6142600AECCA0915480B6338,9C22523C685FF3D5D1E5DEBD,A757D2EA9A7DF7472DF8C55E,77EA498A0CBD1F760370C8D4,A47EA3482803B5D87BFD2E97,001061EDE9D1B1FF88C6E546,E6F318F2887324E3221684BE,A2AC7DC45475145DBFE5D529,D29CE20CF3401A92EB17FE18,826A5AE3BFE61047AD29D186,BC37FA0EF48A970C0777A23F,39D3BE9150540F5D61B41B57,3685E330EC5277A9DD5661C6,5A1F811B0DC9A96F978455CA,46E4BADCEF8F26094DC69573,B7D11415117DB22F1FD0E7C7,13A9B1D07347DFB43BF7AF76,E50F0AABE5161B90A1D45AD0,417360ACCEA4223C331717C8,20713B3F12BAE41349E87E21,7F62C7EEED3589BE160259CF,ACB31989DEFDA7AD460566C2,99138BA80FE1CAD8AF247B19,DBD8F5BFBF4F8E9725C385C2,FBDC4F23F93125BBEEAE800C,); sourceTree = "<group>"; };
--BCE16DD0260827ECF338C787 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (958FF5BA17BA9021F5076BFC,265C2C116740E45DFC9D9495,EC5EA7011BEF58B18D6A1BA1,82A602F72884956279B3793B,75A29E53D8539252B3301E6E,5622E6B0FD20B264F6535DB5,55285D4FEF6F81A4317B6BCF,9AA8500AA5EED0F288E24FE1,2AE030B914AB3EEFD7FB90F9,BF8116F0ECCF3A7B5A7C0913,8ED8630B5F751E9E253B8A33,4BAE9BD8B0499B80AB53221C,E930864F8105F55C8A988836,65631E3A1D532315BF74BA9C,D1C0F3DD0BE894216FC7E7D7,2E2D3509DE30136BB95409EE,65EE858BFD0D425464E00224,7A12C5073BE43DBF1CE86212,F18EC0E491B6E27F5FB2FFCA,4EC2B9A0957C0C7BA4C4D577,6BB9C3DC6569F7413ED60B27,E01EB6CB915B5F55F78F8DB6,D3B8F6FD49FB4AC811675FEB,DAC57CAB226C43889CCD6542,C28F3BF3E86C225EF1674892,522867B08B71605E8B22365C,FD04C6B75D83204140C4DEEA,6E7EE7FB98644E17B9B835D1,C1EFD02EC52400D0F9D0F2B9,3DBFE793B5100C2405F6923E,3A2DD857D1CCC8A23FE24251,0EC86F455714F97754ED72C4,A3BC836AF3CEF11BA90F2319,C7A174E819B459F0D654F47A,F610801BF987C04B2012B8C9,F23DE4DB12695CE16D459521,131430C6B0DCC43DDBA29FCD,B21423E8894281A9047B53A4,CA610B987E15A19399379396,BE27C1336410F70E90F0F8CE,64576F6B578385AC20CCF3BF,394A6E7658BC366D0F1CA38A,38811CA28378E6A4820813DC,787B68294EBA398040FCE3F1,73708DB94B38AB7D108A63DC,D92B5F9C85296A150E0844E1,1A105685347FC75EEF80FFAE,43112985E0A8F7FAAB956A9E,E30B5264FB459950C8F64D8F,317280AA587980E347998259,A77236DFEF0F54D93D1A8A28,F69FAE2620A2AB69BF58D59D,620DCDDB3466AE26B48AB796,873B4C557F0381B65A32D82E,2F46714EC3434CDA72C65CEF,F981D54C81AFEB10623F8DF2,878C53DFB771A8B34DE36F21,9DC61C66646BBB14BE84E746,2A62092D5FAB7508B5E75585,20981E104E400F63191A9A75,88C07C68A7CFD386DB471AF9,BF8C88925F55D6937482C442,7E96AD8A0902263D7707A076,B20A67F92DC2085EAF74C6EC,AC2CFFA14E8CBCC8860E186D,CFFF499B0043ACDE1259D620,354330CE6A98B2498BB64931,7D5C38AAD75E95261497533A,93BC0FF284CF430B7271C283,A159C5AA85A023F1605FAF1E,9140DE44B47D11023645E54B,A2191A91912A864C38C9C072,3E993C6802C1E33EC03EFBC5,48D03194E4C0021D8C102B6C,A9DDBA2899C281474474D15B,DE9CAF6EAE8A9EEE38B602D4,5731981ECDAF108184A64D8B,789B8206C755811BD1748770,B82B6A511CB6BF69986E8CD7,8966B13A60366EE2C1E71807,4FC96E6A3FE1F6C1864D8385,7036F64842CC09961F46F758,479C9B20E12A51FB78B1E04E,8B08C56FB6991764C6574839,91D70C6A0CBCCD71F54D3D1E,C7BDFD07D58F971294CBEDB9,3990EE49B5F26A136F51FF7D,CA489F012425FC11B66E8129,E2F31B51350741E76CBC4DA2,384F3C020C86C71C0269A52B,F7EA28E10FA5E3F8AE73DF73,C70EBB13A3C39F5BBDE1DE67,310CFE6B88A722787ACE1B04,C5CE66648AB6FEA53FE840E5,EDC6BD7E515D6B2527A50752,3E458D48F80DE06C2AB85CEC,66A95F3B5FC23F92E51835C8,AF83C12E670EB2652F3304DB,970E396ECBF0930F4759910B,AE59D2900DA2CF5DD6213423,1DFBB42814BEF5C2E09CA0E0,C0AF378DC6FD2A0BFCD12158,391CDD8430BE8B39EC436A3D,1FA15643DDFDBF502F4427D4,7122E8DC9AADD5D6872C8F9D,DA7766BE1286DCDB1EF22675,7336D7B16D57F0FF98604238,1487E133716D8F9F747CC825,1ABCA4796D5819B1F07F73A7,928C639A0266F05A55F99737,DB9C648BCA90C578F3191478,4AD9E5E0E2567117436435D1,64FA68787E3FF96C50ADFECA,D2727AB0337EE94879B53188,1295C99B088FC4C77ECE56E0,151D8C6D40F3D169A422259D,347D0B4563E800C4844F2942,D30F0EE9C566C24C098AB772,126D439CD3046DC754086477,C11216AB77BE4AAC26F428B4,2AD4CB8F61CAF801CA8F8E0A,A18B9DFB86043150E2D85A29,4CE616E30E7A07ADE97D630E,6C481DFFDB041100E5D7964C,EC702A5026C375B5C001D904,08372A6889FA534DBA21968A,479AAD320AD81938B54B772C,8799F5BE9E3195879D0DFBF6,25C6A5EDB9C7A8CB59B0E58B,7E55F26578D4D1E0C0C2E163,C11EAA42F81C18B8A871166C,); runOnlyForDeploymentPostprocessing = 0; };
-+64292B1C2B2E13EAD8788FC8 = { isa = PBXGroup; children = (5AE3FD3B152F054D10D2D79D,75A37F601A1BC4418DBF5673,38D49F0CC1029D4F9F7F4714,88EE41E90E802F76407F8E4E,F17EB8379178EF804B1C9770,7363CE38FC2E2B8EC79091DD,EF380427ACDEC6B0D0675D84,0FC063C47C1B6FBDC0FB3C93,35AC37C3A96D5BCA42D4ABC8,4C1AE09B96606444A46AA132,1B7CC79EFBED7594F84DBD37,EEA5EA14F4F25876D95A1285,C73ED9EB7064ACDBB2EF3041,10F20CB5269F7E50BBF0AE40,575E3399A1442CCAC5A79931,8C60B0AAF013CD73B180689D,3C241FB52D18614C66A83C76,309C233AE8697475B9123BC8,BF3A69A086EFDEE36CFCEF7B,A14BC9A1582FB7301EBA4EEC,020864086579988BC901BB0A,53BD38A08293BBCCBC182639,16E2A38BC8A7D4D0FB884AB6,18BA2B2B0F1312E3F3B8DBA2,7F9605296A9E8F64599C6D61,28AE99664256BB5FA05152BF,43A08A842E89C864862B3AB0,57D600127F8DC0C4A189ACFA,006CE173AA11C4647C3777A8,BF9238B57F26421F0EB43E52,AD9E2489FC88299405766913,59DB484630DAD05A9DD9EA6F,710754EDDB93961D8CFD06B0,5EACFBA67C89F5CE7A02AA47,F2BB160E136AC572CF8DB69A,C5D2105AF31552EE5133BC3D,07F56AF5C64640432F486F25,3BD1454AEC0C62BC619F529A,364FE2A30DCCDEAF6DAE1687,20D1B2651E00E520C5660692,6AF3F2E542AC14DF20A41F8A,C53F2C997F39A9F76F0FDF26,48E1C9F471B51889D986E066,E9D368B6A679BA4668F1A3B6,D6983BA5CA7041AE8981B978,43E373FACA7D137BB0E474DF,060F57C531851BF81A6A2D68,A1B2C3D4E5F60718293A4B5C,A1B2C3D4E5F60718293A4B5E,354FC70B8CB0A837B12B807B,4B70235FFE972F257D61E968,6E16358245C1D6E4C9ECD5FA,B374C20AACA7AAE5D44C7088,ABBA65B5037C443EA066A8BF,9A0F10BEFD88498D2C5AA47D,448273F1404163A99FD345D3,DDB5FDB8F612C6BD718868E2,7BAEDF1212F9D1065D1112FF,B5981FAF46062A6323066CC1,D81C00A6973F944302FCC28C,F1F1006A6933CF59351244FE,B04FAD42C897506E681468AD,15C6BB68729B79CB1589593B,E1742C549D25653794782E49,D69FD1F200ECE2D7FA951B51,0DB07374C0552052BA7F7854,8D464BD62D730B97B6762067,5224C86BD8E16022D2A3D1FE,24D25E3C50CC9A0575E5FF1D,1E01738CFB87BC0126A2372B,83325D1BB00AFF80B480E04F,524FD5835DE1E773246C7CEA,F1DFF5C89446FB55ABE66E51,A128EE7B1D5AC4CEE859F163,C9F89B7E1AD4F9FE63CB7E8F,DD59F7CEAA11A9F216DD527A,D3F8C56D7B6DEA9C9CA53610,29C0B88DFD31A3CB69BAF601,1C1816364EE73AD87BF627E7,ACC1561DF69FBE51F3219461,35A0CC3E8F23C3EB816A0AB0,2DEC945B188F585D6BE0F4D2,5B44E63C988BDC4F5B5026B9,8D5DFF775EA46C6E23AA28B5,0F5C1FCAA17FA67FE2BE494F,FD01B522CF927B62CC738785,18C6E806A6C11F650900F11C,42F88476143CBFB20B9DD4DF,5D07B3D0A4D991604F15F108,623E748ACDB32B46F1EF2D64,BD74B9ADA42AB5190BABF2E0,064D1D18BF37A576BECF3C4B,E7E0634DF08F36C3C9857CF9,1939436FECE25437CD60CE70,CAD66983B64BEC8DADD8923B,7CF469AB54702446B6BF13AC,80F0CD187C5DB6C728E0F7AE,1F6016C51C4785796B4E10AE,CE88A7095BF805A25364474C,C45AC415A1D962848010FAC1,98FF31CE96596741B0A7A233,5C19D1AF920BB7BB9DDAB5C5,22621929CC1224A7E38CB420,3C7DF7D7BDBE0E190CA358F3,4C15547F7887F6D8488371E6,4B40B47C25CC3D6FEBC90E8D,628D8A061D4436A93C79A6B2,6FDD82CF05C6EB37A51B866C,C8B768A00E2B6A84702F2D49,EAF705621FFD3715639DD39D,A463F1790232D91FE430CB66,94C09502D8BCE582091447F6,0C62FC291D945B322D112CB8,AF752662F5CAF2EA82D4BA88,75E81123FE07B05287A2894B,B1A0375891B9144FB9714900,223EEAD835A8EB0DEE6C9168,EF58C9479E75E06BDA321A90,664C31BA46CF1D5E3B64D435,51E6C9F1887BA490821729AC,0D9E496F6FDD084D2475F032,6142600AECCA0915480B6338,9C22523C685FF3D5D1E5DEBD,A757D2EA9A7DF7472DF8C55E,77EA498A0CBD1F760370C8D4,A47EA3482803B5D87BFD2E97,001061EDE9D1B1FF88C6E546,E6F318F2887324E3221684BE,A2AC7DC45475145DBFE5D529,D29CE20CF3401A92EB17FE18,826A5AE3BFE61047AD29D186,BC37FA0EF48A970C0777A23F,39D3BE9150540F5D61B41B57,3685E330EC5277A9DD5661C6,5A1F811B0DC9A96F978455CA,46E4BADCEF8F26094DC69573,B7D11415117DB22F1FD0E7C7,13A9B1D07347DFB43BF7AF76,E50F0AABE5161B90A1D45AD0,417360ACCEA4223C331717C8,20713B3F12BAE41349E87E21,7F62C7EEED3589BE160259CF,ACB31989DEFDA7AD460566C2,99138BA80FE1CAD8AF247B19,DBD8F5BFBF4F8E9725C385C2,FBDC4F23F93125BBEEAE800C,); sourceTree = "<group>"; };
-+BCE16DD0260827ECF338C787 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (958FF5BA17BA9021F5076BFC,265C2C116740E45DFC9D9495,EC5EA7011BEF58B18D6A1BA1,82A602F72884956279B3793B,75A29E53D8539252B3301E6E,5622E6B0FD20B264F6535DB5,55285D4FEF6F81A4317B6BCF,9AA8500AA5EED0F288E24FE1,2AE030B914AB3EEFD7FB90F9,BF8116F0ECCF3A7B5A7C0913,8ED8630B5F751E9E253B8A33,4BAE9BD8B0499B80AB53221C,E930864F8105F55C8A988836,65631E3A1D532315BF74BA9C,D1C0F3DD0BE894216FC7E7D7,2E2D3509DE30136BB95409EE,65EE858BFD0D425464E00224,7A12C5073BE43DBF1CE86212,F18EC0E491B6E27F5FB2FFCA,4EC2B9A0957C0C7BA4C4D577,6BB9C3DC6569F7413ED60B27,E01EB6CB915B5F55F78F8DB6,D3B8F6FD49FB4AC811675FEB,DAC57CAB226C43889CCD6542,C28F3BF3E86C225EF1674892,522867B08B71605E8B22365C,FD04C6B75D83204140C4DEEA,6E7EE7FB98644E17B9B835D1,C1EFD02EC52400D0F9D0F2B9,3DBFE793B5100C2405F6923E,3A2DD857D1CCC8A23FE24251,0EC86F455714F97754ED72C4,A3BC836AF3CEF11BA90F2319,C7A174E819B459F0D654F47A,F610801BF987C04B2012B8C9,F23DE4DB12695CE16D459521,131430C6B0DCC43DDBA29FCD,B21423E8894281A9047B53A4,CA610B987E15A19399379396,BE27C1336410F70E90F0F8CE,64576F6B578385AC20CCF3BF,394A6E7658BC366D0F1CA38A,38811CA28378E6A4820813DC,787B68294EBA398040FCE3F1,73708DB94B38AB7D108A63DC,D92B5F9C85296A150E0844E1,1A105685347FC75EEF80FFAE,A1B2C3D4E5F60718293A4B5D,A1B2C3D4E5F60718293A4B5F,43112985E0A8F7FAAB956A9E,E30B5264FB459950C8F64D8F,317280AA587980E347998259,A77236DFEF0F54D93D1A8A28,F69FAE2620A2AB69BF58D59D,620DCDDB3466AE26B48AB796,873B4C557F0381B65A32D82E,2F46714EC3434CDA72C65CEF,F981D54C81AFEB10623F8DF2,878C53DFB771A8B34DE36F21,9DC61C66646BBB14BE84E746,2A62092D5FAB7508B5E75585,20981E104E400F63191A9A75,88C07C68A7CFD386DB471AF9,BF8C88925F55D6937482C442,7E96AD8A0902263D7707A076,B20A67F92DC2085EAF74C6EC,AC2CFFA14E8CBCC8860E186D,CFFF499B0043ACDE1259D620,354330CE6A98B2498BB64931,7D5C38AAD75E95261497533A,93BC0FF284CF430B7271C283,A159C5AA85A023F1605FAF1E,9140DE44B47D11023645E54B,A2191A91912A864C38C9C072,3E993C6802C1E33EC03EFBC5,48D03194E4C0021D8C102B6C,A9DDBA2899C281474474D15B,DE9CAF6EAE8A9EEE38B602D4,5731981ECDAF108184A64D8B,789B8206C755811BD1748770,B82B6A511CB6BF69986E8CD7,8966B13A60366EE2C1E71807,4FC96E6A3FE1F6C1864D8385,7036F64842CC09961F46F758,479C9B20E12A51FB78B1E04E,8B08C56FB6991764C6574839,91D70C6A0CBCCD71F54D3D1E,C7BDFD07D58F971294CBEDB9,3990EE49B5F26A136F51FF7D,CA489F012425FC11B66E8129,E2F31B51350741E76CBC4DA2,384F3C020C86C71C0269A52B,F7EA28E10FA5E3F8AE73DF73,C70EBB13A3C39F5BBDE1DE67,310CFE6B88A722787ACE1B04,C5CE66648AB6FEA53FE840E5,EDC6BD7E515D6B2527A50752,3E458D48F80DE06C2AB85CEC,66A95F3B5FC23F92E51835C8,AF83C12E670EB2652F3304DB,970E396ECBF0930F4759910B,AE59D2900DA2CF5DD6213423,1DFBB42814BEF5C2E09CA0E0,C0AF378DC6FD2A0BFCD12158,391CDD8430BE8B39EC436A3D,1FA15643DDFDBF502F4427D4,7122E8DC9AADD5D6872C8F9D,DA7766BE1286DCDB1EF22675,7336D7B16D57F0FF98604238,1487E133716D8F9F747CC825,1ABCA4796D5819B1F07F73A7,928C639A0266F05A55F99737,DB9C648BCA90C578F3191478,4AD9E5E0E2567117436435D1,64FA68787E3FF96C50ADFECA,D2727AB0337EE94879B53188,1295C99B088FC4C77ECE56E0,151D8C6D40F3D169A422259D,347D0B4563E800C4844F2942,D30F0EE9C566C24C098AB772,126D439CD3046DC754086477,C11216AB77BE4AAC26F428B4,2AD4CB8F61CAF801CA8F8E0A,A18B9DFB86043150E2D85A29,4CE616E30E7A07ADE97D630E,6C481DFFDB041100E5D7964C,EC702A5026C375B5C001D904,08372A6889FA534DBA21968A,479AAD320AD81938B54B772C,8799F5BE9E3195879D0DFBF6,25C6A5EDB9C7A8CB59B0E58B,7E55F26578D4D1E0C0C2E163,C11EAA42F81C18B8A871166C,); runOnlyForDeploymentPostprocessing = 0; };
- 0189424A5A60FED329FA868E = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (716E9590E60B3AFA6E62BF18,89029290C8728D04A4CEE9C2,A39309C4376B4D66A5739C05,BFDC2FDA4BF764B4BFA78C09,CF4760C211203FF788F9CDBE,D19948CBF71A0A0E915BCE96,938807265B14843B0403495C,888D6F672462898E1F5643A1,BB1F0347B427CFBDC9729FF5,C08D83D56B3946822B60E6E0,ACAEDEA16659277FB27C1A4A,2C205A7868D17655A7F700CA,); runOnlyForDeploymentPostprocessing = 0; };
+-64292B1C2B2E13EAD8788FC8 = { isa = PBXGroup; children = (5AE3FD3B152F054D10D2D79D,75A37F601A1BC4418DBF5673,38D49F0CC1029D4F9F7F4714,88EE41E90E802F76407F8E4E,F17EB8379178EF804B1C9770,7363CE38FC2E2B8EC79091DD,EF380427ACDEC6B0D0675D84,0FC063C47C1B6FBDC0FB3C93,35AC37C3A96D5BCA42D4ABC8,4C1AE09B96606444A46AA132,1B7CC79EFBED7594F84DBD37,471318BE4FB1E576905FCEE3,EEA5EA14F4F25876D95A1285,C73ED9EB7064ACDBB2EF3041,10F20CB5269F7E50BBF0AE40,575E3399A1442CCAC5A79931,8C60B0AAF013CD73B180689D,3C241FB52D18614C66A83C76,309C233AE8697475B9123BC8,BF3A69A086EFDEE36CFCEF7B,A14BC9A1582FB7301EBA4EEC,020864086579988BC901BB0A,53BD38A08293BBCCBC182639,16E2A38BC8A7D4D0FB884AB6,18BA2B2B0F1312E3F3B8DBA2,7F9605296A9E8F64599C6D61,28AE99664256BB5FA05152BF,43A08A842E89C864862B3AB0,F302364D1E77D9D54EC0F40E,57D600127F8DC0C4A189ACFA,006CE173AA11C4647C3777A8,BF9238B57F26421F0EB43E52,AD9E2489FC88299405766913,59DB484630DAD05A9DD9EA6F,710754EDDB93961D8CFD06B0,5EACFBA67C89F5CE7A02AA47,F2BB160E136AC572CF8DB69A,C5D2105AF31552EE5133BC3D,07F56AF5C64640432F486F25,3BD1454AEC0C62BC619F529A,364FE2A30DCCDEAF6DAE1687,20D1B2651E00E520C5660692,6AF3F2E542AC14DF20A41F8A,C53F2C997F39A9F76F0FDF26,48E1C9F471B51889D986E066,E9D368B6A679BA4668F1A3B6,D6983BA5CA7041AE8981B978,DEC19CAD520E08B9025FBBEF,446985517F2000438E8369C2,8A6CDF4C2209C45D2B9ABED0,43E373FACA7D137BB0E474DF,060F57C531851BF81A6A2D68,354FC70B8CB0A837B12B807B,4B70235FFE972F257D61E968,6E16358245C1D6E4C9ECD5FA,B374C20AACA7AAE5D44C7088,ABBA65B5037C443EA066A8BF,9A0F10BEFD88498D2C5AA47D,448273F1404163A99FD345D3,DDB5FDB8F612C6BD718868E2,7BAEDF1212F9D1065D1112FF,B5981FAF46062A6323066CC1,D81C00A6973F944302FCC28C,F1F1006A6933CF59351244FE,B04FAD42C897506E681468AD,C7B31E891FEC1C2725ED015B,15C6BB68729B79CB1589593B,E1742C549D25653794782E49,D69FD1F200ECE2D7FA951B51,0DB07374C0552052BA7F7854,8D464BD62D730B97B6762067,5224C86BD8E16022D2A3D1FE,24D25E3C50CC9A0575E5FF1D,1E01738CFB87BC0126A2372B,83325D1BB00AFF80B480E04F,524FD5835DE1E773246C7CEA,F1DFF5C89446FB55ABE66E51,A128EE7B1D5AC4CEE859F163,C9F89B7E1AD4F9FE63CB7E8F,09F048A709DA9CFA3D1320E5,B9C8B2C6E289B5F2B798A6A7,F230DB663E0D3F31C76C36A6,ED168F9C2FC66F4BD2ED9CB5,DD59F7CEAA11A9F216DD527A,A4689365BB4AD4293C361613,D3F8C56D7B6DEA9C9CA53610,29C0B88DFD31A3CB69BAF601,1C1816364EE73AD87BF627E7,ACC1561DF69FBE51F3219461,35A0CC3E8F23C3EB816A0AB0,2DEC945B188F585D6BE0F4D2,5B44E63C988BDC4F5B5026B9,8D5DFF775EA46C6E23AA28B5,0F5C1FCAA17FA67FE2BE494F,FD01B522CF927B62CC738785,18C6E806A6C11F650900F11C,19642C7F07AF7B07E88B9323,42F88476143CBFB20B9DD4DF,5D07B3D0A4D991604F15F108,623E748ACDB32B46F1EF2D64,BD74B9ADA42AB5190BABF2E0,064D1D18BF37A576BECF3C4B,E7E0634DF08F36C3C9857CF9,1939436FECE25437CD60CE70,00A0C20040DCA5532095169E,CAD66983B64BEC8DADD8923B,7CF469AB54702446B6BF13AC,80F0CD187C5DB6C728E0F7AE,1F6016C51C4785796B4E10AE,CE88A7095BF805A25364474C,C45AC415A1D962848010FAC1,98FF31CE96596741B0A7A233,5C19D1AF920BB7BB9DDAB5C5,22621929CC1224A7E38CB420,3C7DF7D7BDBE0E190CA358F3,4C15547F7887F6D8488371E6,4B40B47C25CC3D6FEBC90E8D,628D8A061D4436A93C79A6B2,6FDD82CF05C6EB37A51B866C,C8B768A00E2B6A84702F2D49,EAF705621FFD3715639DD39D,A463F1790232D91FE430CB66,94C09502D8BCE582091447F6,0C62FC291D945B322D112CB8,AF752662F5CAF2EA82D4BA88,75E81123FE07B05287A2894B,B1A0375891B9144FB9714900,223EEAD835A8EB0DEE6C9168,EF58C9479E75E06BDA321A90,664C31BA46CF1D5E3B64D435,51E6C9F1887BA490821729AC,0D9E496F6FDD084D2475F032,6142600AECCA0915480B6338,9C22523C685FF3D5D1E5DEBD,A757D2EA9A7DF7472DF8C55E,77EA498A0CBD1F760370C8D4,A47EA3482803B5D87BFD2E97,001061EDE9D1B1FF88C6E546,E6F318F2887324E3221684BE,A2AC7DC45475145DBFE5D529,D29CE20CF3401A92EB17FE18,826A5AE3BFE61047AD29D186,BC37FA0EF48A970C0777A23F,39D3BE9150540F5D61B41B57,3685E330EC5277A9DD5661C6,5A1F811B0DC9A96F978455CA,46E4BADCEF8F26094DC69573,B7D11415117DB22F1FD0E7C7,13A9B1D07347DFB43BF7AF76,E50F0AABE5161B90A1D45AD0,417360ACCEA4223C331717C8,20713B3F12BAE41349E87E21,D273BA948CEFC704CA4DB862,7F62C7EEED3589BE160259CF,ACB31989DEFDA7AD460566C2,99138BA80FE1CAD8AF247B19,DBD8F5BFBF4F8E9725C385C2,FBDC4F23F93125BBEEAE800C,); sourceTree = "<group>"; };
+-BCE16DD0260827ECF338C787 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (958FF5BA17BA9021F5076BFC,265C2C116740E45DFC9D9495,EC5EA7011BEF58B18D6A1BA1,82A602F72884956279B3793B,75A29E53D8539252B3301E6E,5622E6B0FD20B264F6535DB5,55285D4FEF6F81A4317B6BCF,9AA8500AA5EED0F288E24FE1,2AE030B914AB3EEFD7FB90F9,BF8116F0ECCF3A7B5A7C0913,8ED8630B5F751E9E253B8A33,4BAFB765520A7471B8BEB550,4BAE9BD8B0499B80AB53221C,E930864F8105F55C8A988836,65631E3A1D532315BF74BA9C,D1C0F3DD0BE894216FC7E7D7,2E2D3509DE30136BB95409EE,65EE858BFD0D425464E00224,7A12C5073BE43DBF1CE86212,F18EC0E491B6E27F5FB2FFCA,4EC2B9A0957C0C7BA4C4D577,6BB9C3DC6569F7413ED60B27,E01EB6CB915B5F55F78F8DB6,D3B8F6FD49FB4AC811675FEB,DAC57CAB226C43889CCD6542,C28F3BF3E86C225EF1674892,522867B08B71605E8B22365C,FD04C6B75D83204140C4DEEA,F246E88AD9A41DA75C9F5603,6E7EE7FB98644E17B9B835D1,C1EFD02EC52400D0F9D0F2B9,3DBFE793B5100C2405F6923E,3A2DD857D1CCC8A23FE24251,0EC86F455714F97754ED72C4,A3BC836AF3CEF11BA90F2319,C7A174E819B459F0D654F47A,F610801BF987C04B2012B8C9,F23DE4DB12695CE16D459521,131430C6B0DCC43DDBA29FCD,B21423E8894281A9047B53A4,CA610B987E15A19399379396,BE27C1336410F70E90F0F8CE,64576F6B578385AC20CCF3BF,394A6E7658BC366D0F1CA38A,38811CA28378E6A4820813DC,787B68294EBA398040FCE3F1,73708DB94B38AB7D108A63DC,CD4250E1A7179BD83AB266F0,D744F7E2D389F2EDD11BB55F,55A7E0B7940EAEF2E0237322,D92B5F9C85296A150E0844E1,1A105685347FC75EEF80FFAE,43112985E0A8F7FAAB956A9E,E30B5264FB459950C8F64D8F,317280AA587980E347998259,A77236DFEF0F54D93D1A8A28,F69FAE2620A2AB69BF58D59D,620DCDDB3466AE26B48AB796,873B4C557F0381B65A32D82E,2F46714EC3434CDA72C65CEF,F981D54C81AFEB10623F8DF2,878C53DFB771A8B34DE36F21,9DC61C66646BBB14BE84E746,2A62092D5FAB7508B5E75585,20981E104E400F63191A9A75,5FDCD9371D3BE4233F4BCBEA,88C07C68A7CFD386DB471AF9,BF8C88925F55D6937482C442,7E96AD8A0902263D7707A076,B20A67F92DC2085EAF74C6EC,AC2CFFA14E8CBCC8860E186D,CFFF499B0043ACDE1259D620,354330CE6A98B2498BB64931,7D5C38AAD75E95261497533A,93BC0FF284CF430B7271C283,A159C5AA85A023F1605FAF1E,9140DE44B47D11023645E54B,A2191A91912A864C38C9C072,3E993C6802C1E33EC03EFBC5,730B870D238ACB7DE86259A1,DC252697E3998D64E371B3A9,A6127BC903C45E3E7E63D719,CCD50B59430F3ED40C0C53B1,48D03194E4C0021D8C102B6C,8425FAC398B1222CB88A9042,A9DDBA2899C281474474D15B,DE9CAF6EAE8A9EEE38B602D4,5731981ECDAF108184A64D8B,789B8206C755811BD1748770,B82B6A511CB6BF69986E8CD7,8966B13A60366EE2C1E71807,4FC96E6A3FE1F6C1864D8385,7036F64842CC09961F46F758,479C9B20E12A51FB78B1E04E,8B08C56FB6991764C6574839,91D70C6A0CBCCD71F54D3D1E,E050E568671940D795497CB7,C7BDFD07D58F971294CBEDB9,3990EE49B5F26A136F51FF7D,CA489F012425FC11B66E8129,E2F31B51350741E76CBC4DA2,384F3C020C86C71C0269A52B,F7EA28E10FA5E3F8AE73DF73,C70EBB13A3C39F5BBDE1DE67,FE01084CEB497994015749A8,310CFE6B88A722787ACE1B04,C5CE66648AB6FEA53FE840E5,EDC6BD7E515D6B2527A50752,3E458D48F80DE06C2AB85CEC,66A95F3B5FC23F92E51835C8,AF83C12E670EB2652F3304DB,970E396ECBF0930F4759910B,AE59D2900DA2CF5DD6213423,1DFBB42814BEF5C2E09CA0E0,C0AF378DC6FD2A0BFCD12158,391CDD8430BE8B39EC436A3D,1FA15643DDFDBF502F4427D4,7122E8DC9AADD5D6872C8F9D,DA7766BE1286DCDB1EF22675,7336D7B16D57F0FF98604238,1487E133716D8F9F747CC825,1ABCA4796D5819B1F07F73A7,928C639A0266F05A55F99737,DB9C648BCA90C578F3191478,4AD9E5E0E2567117436435D1,64FA68787E3FF96C50ADFECA,D2727AB0337EE94879B53188,1295C99B088FC4C77ECE56E0,151D8C6D40F3D169A422259D,347D0B4563E800C4844F2942,D30F0EE9C566C24C098AB772,126D439CD3046DC754086477,C11216AB77BE4AAC26F428B4,2AD4CB8F61CAF801CA8F8E0A,A18B9DFB86043150E2D85A29,4CE616E30E7A07ADE97D630E,6C481DFFDB041100E5D7964C,EC702A5026C375B5C001D904,08372A6889FA534DBA21968A,479AAD320AD81938B54B772C,8799F5BE9E3195879D0DFBF6,25C6A5EDB9C7A8CB59B0E58B,7E55F26578D4D1E0C0C2E163,C11EAA42F81C18B8A871166C,); runOnlyForDeploymentPostprocessing = 0; };
+-0189424A5A60FED329FA868E = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (716E9590E60B3AFA6E62BF18,89029290C8728D04A4CEE9C2,A39309C4376B4D66A5739C05,BFDC2FDA4BF764B4BFA78C09,CF4760C211203FF788F9CDBE,D19948CBF71A0A0E915BCE96,938807265B14843B0403495C,888D6F672462898E1F5643A1,16FA076CDBEDC6E5B3293D6C,BB1F0347B427CFBDC9729FF5,C08D83D56B3946822B60E6E0,ACAEDEA16659277FB27C1A4A,2C205A7868D17655A7F700CA,); runOnlyForDeploymentPostprocessing = 0; };
++64292B1C2B2E13EAD8788FC8 = { isa = PBXGroup; children = (5AE3FD3B152F054D10D2D79D,75A37F601A1BC4418DBF5673,38D49F0CC1029D4F9F7F4714,88EE41E90E802F76407F8E4E,F17EB8379178EF804B1C9770,7363CE38FC2E2B8EC79091DD,EF380427ACDEC6B0D0675D84,0FC063C47C1B6FBDC0FB3C93,35AC37C3A96D5BCA42D4ABC8,4C1AE09B96606444A46AA132,1B7CC79EFBED7594F84DBD37,EEA5EA14F4F25876D95A1285,C73ED9EB7064ACDBB2EF3041,10F20CB5269F7E50BBF0AE40,575E3399A1442CCAC5A79931,8C60B0AAF013CD73B180689D,3C241FB52D18614C66A83C76,309C233AE8697475B9123BC8,BF3A69A086EFDEE36CFCEF7B,A14BC9A1582FB7301EBA4EEC,020864086579988BC901BB0A,53BD38A08293BBCCBC182639,16E2A38BC8A7D4D0FB884AB6,18BA2B2B0F1312E3F3B8DBA2,7F9605296A9E8F64599C6D61,28AE99664256BB5FA05152BF,43A08A842E89C864862B3AB0,57D600127F8DC0C4A189ACFA,006CE173AA11C4647C3777A8,BF9238B57F26421F0EB43E52,AD9E2489FC88299405766913,59DB484630DAD05A9DD9EA6F,710754EDDB93961D8CFD06B0,5EACFBA67C89F5CE7A02AA47,F2BB160E136AC572CF8DB69A,C5D2105AF31552EE5133BC3D,07F56AF5C64640432F486F25,3BD1454AEC0C62BC619F529A,364FE2A30DCCDEAF6DAE1687,20D1B2651E00E520C5660692,6AF3F2E542AC14DF20A41F8A,C53F2C997F39A9F76F0FDF26,48E1C9F471B51889D986E066,E9D368B6A679BA4668F1A3B6,D6983BA5CA7041AE8981B978,43E373FACA7D137BB0E474DF,060F57C531851BF81A6A2D68,A1B2C3D4E5F60718293A4B5C,A1B2C3D4E5F60718293A4B5E,354FC70B8CB0A837B12B807B,4B70235FFE972F257D61E968,6E16358245C1D6E4C9ECD5FA,B374C20AACA7AAE5D44C7088,ABBA65B5037C443EA066A8BF,9A0F10BEFD88498D2C5AA47D,448273F1404163A99FD345D3,DDB5FDB8F612C6BD718868E2,7BAEDF1212F9D1065D1112FF,B5981FAF46062A6323066CC1,D81C00A6973F944302FCC28C,F1F1006A6933CF59351244FE,B04FAD42C897506E681468AD,15C6BB68729B79CB1589593B,E1742C549D25653794782E49,D69FD1F200ECE2D7FA951B51,0DB07374C0552052BA7F7854,8D464BD62D730B97B6762067,5224C86BD8E16022D2A3D1FE,24D25E3C50CC9A0575E5FF1D,1E01738CFB87BC0126A2372B,83325D1BB00AFF80B480E04F,524FD5835DE1E773246C7CEA,F1DFF5C89446FB55ABE66E51,A128EE7B1D5AC4CEE859F163,C9F89B7E1AD4F9FE63CB7E8F,DD59F7CEAA11A9F216DD527A,D3F8C56D7B6DEA9C9CA53610,29C0B88DFD31A3CB69BAF601,1C1816364EE73AD87BF627E7,ACC1561DF69FBE51F3219461,35A0CC3E8F23C3EB816A0AB0,2DEC945B188F585D6BE0F4D2,5B44E63C988BDC4F5B5026B9,8D5DFF775EA46C6E23AA28B5,0F5C1FCAA17FA67FE2BE494F,FD01B522CF927B62CC738785,18C6E806A6C11F650900F11C,42F88476143CBFB20B9DD4DF,5D07B3D0A4D991604F15F108,623E748ACDB32B46F1EF2D64,BD74B9ADA42AB5190BABF2E0,064D1D18BF37A576BECF3C4B,E7E0634DF08F36C3C9857CF9,1939436FECE25437CD60CE70,CAD66983B64BEC8DADD8923B,7CF469AB54702446B6BF13AC,80F0CD187C5DB6C728E0F7AE,1F6016C51C4785796B4E10AE,CE88A7095BF805A25364474C,C45AC415A1D962848010FAC1,98FF31CE96596741B0A7A233,5C19D1AF920BB7BB9DDAB5C5,22621929CC1224A7E38CB420,3C7DF7D7BDBE0E190CA358F3,4C15547F7887F6D8488371E6,4B40B47C25CC3D6FEBC90E8D,628D8A061D4436A93C79A6B2,6FDD82CF05C6EB37A51B866C,C8B768A00E2B6A84702F2D49,EAF705621FFD3715639DD39D,A463F1790232D91FE430CB66,94C09502D8BCE582091447F6,0C62FC291D945B322D112CB8,AF752662F5CAF2EA82D4BA88,75E81123FE07B05287A2894B,B1A0375891B9144FB9714900,223EEAD835A8EB0DEE6C9168,EF58C9479E75E06BDA321A90,664C31BA46CF1D5E3B64D435,51E6C9F1887BA490821729AC,0D9E496F6FDD084D2475F032,6142600AECCA0915480B6338,9C22523C685FF3D5D1E5DEBD,A757D2EA9A7DF7472DF8C55E,77EA498A0CBD1F760370C8D4,A47EA3482803B5D87BFD2E97,001061EDE9D1B1FF88C6E546,E6F318F2887324E3221684BE,A2AC7DC45475145DBFE5D529,D29CE20CF3401A92EB17FE18,826A5AE3BFE61047AD29D186,BC37FA0EF48A970C0777A23F,39D3BE9150540F5D61B41B57,3685E330EC5277A9DD5661C6,5A1F811B0DC9A96F978455CA,46E4BADCEF8F26094DC69573,B7D11415117DB22F1FD0E7C7,13A9B1D07347DFB43BF7AF76,E50F0AABE5161B90A1D45AD0,417360ACCEA4223C331717C8,20713B3F12BAE41349E87E21,7F62C7EEED3589BE160259CF,ACB31989DEFDA7AD460566C2,99138BA80FE1CAD8AF247B19,DBD8F5BFBF4F8E9725C385C2,FBDC4F23F93125BBEEAE800C,,471318BE4FB1E576905FCEE3,F302364D1E77D9D54EC0F40E,DEC19CAD520E08B9025FBBEF,446985517F2000438E8369C2,8A6CDF4C2209C45D2B9ABED0,C7B31E891FEC1C2725ED015B,09F048A709DA9CFA3D1320E5,B9C8B2C6E289B5F2B798A6A7,F230DB663E0D3F31C76C36A6,ED168F9C2FC66F4BD2ED9CB5,A4689365BB4AD4293C361613,19642C7F07AF7B07E88B9323,00A0C20040DCA5532095169E,D273BA948CEFC704CA4DB862); sourceTree = "<group>"; };
++BCE16DD0260827ECF338C787 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (958FF5BA17BA9021F5076BFC,265C2C116740E45DFC9D9495,EC5EA7011BEF58B18D6A1BA1,82A602F72884956279B3793B,75A29E53D8539252B3301E6E,5622E6B0FD20B264F6535DB5,55285D4FEF6F81A4317B6BCF,9AA8500AA5EED0F288E24FE1,2AE030B914AB3EEFD7FB90F9,BF8116F0ECCF3A7B5A7C0913,8ED8630B5F751E9E253B8A33,4BAE9BD8B0499B80AB53221C,E930864F8105F55C8A988836,65631E3A1D532315BF74BA9C,D1C0F3DD0BE894216FC7E7D7,2E2D3509DE30136BB95409EE,65EE858BFD0D425464E00224,7A12C5073BE43DBF1CE86212,F18EC0E491B6E27F5FB2FFCA,4EC2B9A0957C0C7BA4C4D577,6BB9C3DC6569F7413ED60B27,E01EB6CB915B5F55F78F8DB6,D3B8F6FD49FB4AC811675FEB,DAC57CAB226C43889CCD6542,C28F3BF3E86C225EF1674892,522867B08B71605E8B22365C,FD04C6B75D83204140C4DEEA,6E7EE7FB98644E17B9B835D1,C1EFD02EC52400D0F9D0F2B9,3DBFE793B5100C2405F6923E,3A2DD857D1CCC8A23FE24251,0EC86F455714F97754ED72C4,A3BC836AF3CEF11BA90F2319,C7A174E819B459F0D654F47A,F610801BF987C04B2012B8C9,F23DE4DB12695CE16D459521,131430C6B0DCC43DDBA29FCD,B21423E8894281A9047B53A4,CA610B987E15A19399379396,BE27C1336410F70E90F0F8CE,64576F6B578385AC20CCF3BF,394A6E7658BC366D0F1CA38A,38811CA28378E6A4820813DC,787B68294EBA398040FCE3F1,73708DB94B38AB7D108A63DC,D92B5F9C85296A150E0844E1,1A105685347FC75EEF80FFAE,A1B2C3D4E5F60718293A4B5D,A1B2C3D4E5F60718293A4B5F,43112985E0A8F7FAAB956A9E,E30B5264FB459950C8F64D8F,317280AA587980E347998259,A77236DFEF0F54D93D1A8A28,F69FAE2620A2AB69BF58D59D,620DCDDB3466AE26B48AB796,873B4C557F0381B65A32D82E,2F46714EC3434CDA72C65CEF,F981D54C81AFEB10623F8DF2,878C53DFB771A8B34DE36F21,9DC61C66646BBB14BE84E746,2A62092D5FAB7508B5E75585,20981E104E400F63191A9A75,88C07C68A7CFD386DB471AF9,BF8C88925F55D6937482C442,7E96AD8A0902263D7707A076,B20A67F92DC2085EAF74C6EC,AC2CFFA14E8CBCC8860E186D,CFFF499B0043ACDE1259D620,354330CE6A98B2498BB64931,7D5C38AAD75E95261497533A,93BC0FF284CF430B7271C283,A159C5AA85A023F1605FAF1E,9140DE44B47D11023645E54B,A2191A91912A864C38C9C072,3E993C6802C1E33EC03EFBC5,48D03194E4C0021D8C102B6C,A9DDBA2899C281474474D15B,DE9CAF6EAE8A9EEE38B602D4,5731981ECDAF108184A64D8B,789B8206C755811BD1748770,B82B6A511CB6BF69986E8CD7,8966B13A60366EE2C1E71807,4FC96E6A3FE1F6C1864D8385,7036F64842CC09961F46F758,479C9B20E12A51FB78B1E04E,8B08C56FB6991764C6574839,91D70C6A0CBCCD71F54D3D1E,C7BDFD07D58F971294CBEDB9,3990EE49B5F26A136F51FF7D,CA489F012425FC11B66E8129,E2F31B51350741E76CBC4DA2,384F3C020C86C71C0269A52B,F7EA28E10FA5E3F8AE73DF73,C70EBB13A3C39F5BBDE1DE67,310CFE6B88A722787ACE1B04,C5CE66648AB6FEA53FE840E5,EDC6BD7E515D6B2527A50752,3E458D48F80DE06C2AB85CEC,66A95F3B5FC23F92E51835C8,AF83C12E670EB2652F3304DB,970E396ECBF0930F4759910B,AE59D2900DA2CF5DD6213423,1DFBB42814BEF5C2E09CA0E0,C0AF378DC6FD2A0BFCD12158,391CDD8430BE8B39EC436A3D,1FA15643DDFDBF502F4427D4,7122E8DC9AADD5D6872C8F9D,DA7766BE1286DCDB1EF22675,7336D7B16D57F0FF98604238,1487E133716D8F9F747CC825,1ABCA4796D5819B1F07F73A7,928C639A0266F05A55F99737,DB9C648BCA90C578F3191478,4AD9E5E0E2567117436435D1,64FA68787E3FF96C50ADFECA,D2727AB0337EE94879B53188,1295C99B088FC4C77ECE56E0,151D8C6D40F3D169A422259D,347D0B4563E800C4844F2942,D30F0EE9C566C24C098AB772,126D439CD3046DC754086477,C11216AB77BE4AAC26F428B4,2AD4CB8F61CAF801CA8F8E0A,A18B9DFB86043150E2D85A29,4CE616E30E7A07ADE97D630E,6C481DFFDB041100E5D7964C,EC702A5026C375B5C001D904,08372A6889FA534DBA21968A,479AAD320AD81938B54B772C,8799F5BE9E3195879D0DFBF6,25C6A5EDB9C7A8CB59B0E58B,7E55F26578D4D1E0C0C2E163,C11EAA42F81C18B8A871166C,,4BAFB765520A7471B8BEB550,F246E88AD9A41DA75C9F5603,CD4250E1A7179BD83AB266F0,D744F7E2D389F2EDD11BB55F,55A7E0B7940EAEF2E0237322,5FDCD9371D3BE4233F4BCBEA,730B870D238ACB7DE86259A1,DC252697E3998D64E371B3A9,A6127BC903C45E3E7E63D719,CCD50B59430F3ED40C0C53B1,8425FAC398B1222CB88A9042,E050E568671940D795497CB7,FE01084CEB497994015749A8); runOnlyForDeploymentPostprocessing = 0; };
++0189424A5A60FED329FA868E = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (716E9590E60B3AFA6E62BF18,89029290C8728D04A4CEE9C2,A39309C4376B4D66A5739C05,BFDC2FDA4BF764B4BFA78C09,CF4760C211203FF788F9CDBE,D19948CBF71A0A0E915BCE96,938807265B14843B0403495C,888D6F672462898E1F5643A1,BB1F0347B427CFBDC9729FF5,C08D83D56B3946822B60E6E0,ACAEDEA16659277FB27C1A4A,2C205A7868D17655A7F700CA,,16FA076CDBEDC6E5B3293D6C); runOnlyForDeploymentPostprocessing = 0; };
  7561BFB015D8F536760CB671 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
  89E1FD6268CC0F221A2BE178 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {CLANG_ENABLE_MODULES = "YES";}; };
+ E6DE6C99132752C914FEF632 = { isa = XCBuildConfiguration; name = Release; buildSettings = {CLANG_ENABLE_MODULES = "YES";}; };
