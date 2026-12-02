@@ -40,7 +40,9 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    # macos-13 是 Intel 池，跟一直排不上队的 macos-14/15 arm64 池不是同一个队列，
+    # 用来在 Codemagic 排不上时抢一次编译。
+    runs-on: macos-13
     timeout-minutes: 60
 
     steps:
@@ -49,6 +51,7 @@ jobs:
 
       - name: 记录工具链版本
         run: |
+          ls /Applications | grep -i xcode || true
           xcodebuild -version
           sw_vers
           xcodebuild -showsdks | grep -i iphoneos || true
