@@ -714,10 +714,10 @@ index 1179902..4e7d433 100644
              throw TailingError.protocolFailure(CWL("TCP 读取长度异常"))
 diff --git a/App/VogeConnection.swift b/App/VogeConnection.swift
 new file mode 100644
-index 0000000..b4181e2
+index 0000000..7a77405
 --- /dev/null
 +++ b/App/VogeConnection.swift
-@@ -0,0 +1,807 @@
+@@ -0,0 +1,843 @@
 +import Foundation
 +
 +/// 无极 VOGE DS625X 七寸 TFT 仪表（亿连 EasyConn / PXC + RV 投屏）会话。
@@ -916,23 +916,59 @@ index 0000000..b4181e2
 +            attempt += 1
 +            let package = packages[index % packages.count]
 +            index += 1
++            let socket: TailingSocket
 +            do {
-+                let socket = try TailingSocket.create()
-+                defer { socket.close() }
++                socket = try TailingSocket.create()
++            } catch {
++                log("\(dashboard) 敲门#\(attempt) 建 socket 失败：\(error.localizedDescription)")
++                Thread.sleep(forTimeInterval: 2.5)
++                continue
++            }
++            do {
 +                try socket.connect(localIP: localIP, remoteIP: target, port: Port.probe, timeout: 2)
 +                let body = try TailingProtocol.json(["phoneType": "Android", "packageName": package])
 +                try socket.write(TailingProtocol.control(Command.wakeProbe, payload: body))
 +                let reply = try TailingProtocol.readControl { try socket.readExactly($0, timeout: 3) }
 +                let text = String(data: reply.payload, encoding: .utf8) ?? ""
 +                if reply.command == Command.wakeProbeAck {
-+                    log("\(dashboard) 敲门#\(attempt) \(package) → 仪表应答 0x70000011 \(text)，等它回连")
++                    log("\(dashboard) 敲门#\(attempt) \(package) → 仪表应答 0x70000011 \(text)，转入 10930 长连保活")
 +                } else {
-+                    log("\(dashboard) 敲门#\(attempt) \(package) → 0x\(String(format: "%08x", reply.command)) \(text)")
++                    log("\(dashboard) 敲门#\(attempt) \(package) → 0x\(String(format: "%08x", reply.command)) \(text)，转入 10930 长连保活")
 +                }
++                // 关键：真实 CarWith 连上 10930 后是一直挂着的（2 秒一次 0x70000000）。
++                // 我们原来读完应答就关，仪表约 2 分钟后判定手机离线，把 10922 会话踢掉
++                // （实车表现为"投屏 2 分多钟断一次，几秒后重连"）。
++                try holdProbe(socket)
 +            } catch {
 +                log("\(dashboard) 敲门#\(attempt) \(target):\(Port.probe) \(package) 失败：\(error.localizedDescription)")
 +            }
++            socket.close()
 +            Thread.sleep(forTimeInterval: 2.5)
++        }
++    }
++
++    /// 10930 长连保活：仪表把这根连接当作"手机还在"的锚点。
++    /// 每 2 秒一个 `0x70000000` 心跳；仪表回的应答顺手读掉，避免接收缓冲越积越多。
++    /// 写失败或会话结束就抛错，回到外层重连。
++    private func holdProbe(_ socket: TailingSocket) throws {
++        var ticks = 0
++        while true {
++            condition.lock()
++            let done = closed || failure != nil
++            condition.unlock()
++            if done { throw TailingError.closed }
++            try socket.write(TailingProtocol.control(Command.heartbeat))
++            ticks += 1
++            if ticks == 1 || ticks % 30 == 0 {
++                log("\(dashboard) 10930 保活中（第 \(ticks) 次心跳，连接不关）")
++            }
++            // 有应答就读掉；没有就等 0.3 秒继续。读失败不影响保活本身。
++            if let reply = try? TailingProtocol.readControl({ try socket.readExactly($0, timeout: 0.3) }) {
++                if reply.command != Command.heartbeat + 1 {
++                    log("\(dashboard) 10930 保活收到 0x\(String(format: "%08x", reply.command))（\(reply.payload.count) 字节）")
++                }
++            }
++            Thread.sleep(forTimeInterval: 2)
 +        }
 +    }
 +
@@ -1204,7 +1240,7 @@ index 0000000..b4181e2
 +
 +    private func startHeartbeat(on socket: TailingSocket) {
 +        let timer = DispatchSource.makeTimerSource(queue: scheduler)
-+        timer.schedule(deadline: .now() + 4, repeating: 4)
++        timer.schedule(deadline: .now() + 2, repeating: 2)
 +        timer.setEventHandler { [weak self] in
 +            guard let self else { return }
 +            self.condition.lock()
@@ -1219,13 +1255,13 @@ index 0000000..b4181e2
 +            }
 +            self.lastSeenPollGeneration = generation
 +            let stalled = self.stalledHeartbeats
-+            let giveUp = stalled >= 8
++            let giveUp = stalled >= 15
 +            self.condition.unlock()
-+            if stalled == 3 {
++            if stalled == 6 {
 +                self.log("\(self.dashboard) 警告：仪表已 12 秒没有拉帧（画面可能定格），继续观察")
 +            }
 +            if giveUp {
-+                self.log("\(self.dashboard) 仪表已 \(stalled * 4) 秒没有拉帧，判定卡死，主动断开重连")
++                self.log("\(self.dashboard) 仪表已 \(stalled * 2) 秒没有拉帧，判定卡死，主动断开重连")
 +                self.fail(TailingError.timeout(CWL("仪表长时间未拉帧，主动重连")))
 +                return
 +            }
@@ -1241,7 +1277,7 @@ index 0000000..b4181e2
 +        timers.append(timer)
 +        condition.unlock()
 +        timer.resume()
-+        log("\(dashboard) 心跳已启动（4 秒一次 0x70000000）")
++        log("\(dashboard) 心跳已启动（2 秒一次 0x70000000，与官方 SDK 一致）")
 +    }
 +
 +    // MARK: - 媒体面 10921
